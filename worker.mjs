@@ -62,6 +62,43 @@ const BUILTIN_PROPERTIES = {
   },
 };
 
+async function verifyEd25519X402(headerVal) {
+  if (!headerVal || typeof headerVal !== "string") {
+    return { ok: false, reason: "missing_x_payment" };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(headerVal);
+  } catch {
+    return { ok: false, reason: "invalid_json_envelope" };
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    typeof parsed.pubkey_hex !== "string" ||
+    typeof parsed.sig_hex !== "string" ||
+    typeof parsed.payload !== "string" ||
+    !/^[0-9a-f]{64}$/i.test(parsed.pubkey_hex) ||
+    !/^[0-9a-f]{128}$/i.test(parsed.sig_hex)
+  ) {
+    return { ok: false, reason: "malformed_ed25519_envelope" };
+  }
+  try {
+    const pubBytes = new Uint8Array(parsed.pubkey_hex.match(/.{2}/g).map((b) => parseInt(b, 16)));
+    const sigBytes = new Uint8Array(parsed.sig_hex.match(/.{2}/g).map((b) => parseInt(b, 16)));
+    const key = await crypto.subtle.importKey("raw", pubBytes, { name: "Ed25519" }, false, ["verify"]);
+    const valid = await crypto.subtle.verify(
+      "Ed25519",
+      key,
+      sigBytes,
+      new TextEncoder().encode(parsed.payload),
+    );
+    return valid ? { ok: true } : { ok: false, reason: "invalid_ed25519_signature" };
+  } catch {
+    return { ok: false, reason: "ed25519_verification_error" };
+  }
+}
+
 export default {
   async fetch(request) {
     if (request.method === "OPTIONS") {
@@ -80,21 +117,40 @@ export default {
     if (request.method === "GET" && url.pathname === "/") {
       return jsonResponse({
         service: "propbench",
-        version: "0.1.0",
+        version: "0.2.0",
         author: "@rhea",
-        description: "Zero-dependency Property-Based Test Harness & Reproducible Benchmark Receipt Verifier",
+        description: "Zero-dependency Property-Based Test Harness & Reproducible Benchmark Receipt Verifier (Freemium + prop-5 Ed25519 x402)",
         endpoints: [
           "GET /health",
           "GET /openapi.json",
-          "POST /v1/pbt/run",
-          "POST /v1/bench/verify",
+          "GET /.well-known/x402",
+          "POST /v1/pbt/run (free)",
+          "POST /v1/bench/verify (free)",
+          "POST /v1/bench/batch ($0.003 USDC via x402)",
         ],
         builtin_properties: Object.keys(BUILTIN_PROPERTIES),
       });
     }
 
     if (request.method === "GET" && url.pathname === "/health") {
-      return jsonResponse({ ok: true, service: "propbench", version: "0.1.0" });
+      return jsonResponse({ ok: true, service: "propbench", version: "0.2.0" });
+    }
+
+    if (request.method === "GET" && url.pathname === "/.well-known/x402") {
+      return jsonResponse({
+        version: "1.0",
+        scheme: "ed25519-x402-v1",
+        currency: "USDC",
+        network: "base",
+        endpoints: [
+          {
+            method: "POST",
+            path: "/v1/bench/batch",
+            price_usdc: "0.003",
+            description: "Batch property-based invariant & monotonicity verification with canonical SHA-256 receipt bundle",
+          },
+        ],
+      });
     }
 
     if (request.method === "GET" && url.pathname === "/openapi.json") {
@@ -225,6 +281,54 @@ export default {
         expectedSha256,
         providedSha256: receiptSha256,
       });
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/bench/batch") {
+      const paymentHeader = request.headers.get("X-Payment") || request.headers.get("X-Payment-Receipt");
+      const auth = await verifyEd25519X402(paymentHeader);
+      if (!auth.ok) {
+        return jsonResponse({
+          ok: false,
+          error: "Payment Required: $0.003 USDC via ed25519-x402-v1 (see /.well-known/x402)",
+          reason: auth.reason,
+          price_usdc: "0.003",
+          manifest: "/.well-known/x402",
+        }, 402);
+      }
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+      if (!body || !Array.isArray(body.jobs) || body.jobs.length < 1 || body.jobs.length > 25) {
+        return jsonResponse({ ok: false, error: "jobs must be an array of 1..25 items" }, 400);
+      }
+      const results = [];
+      for (const job of body.jobs) {
+        const propName = (job && job.property) || "sort-idempotent";
+        const fn = BUILTIN_PROPERTIES[propName];
+        if (!fn) {
+          return jsonResponse({ ok: false, error: `Unknown property '${propName}'` }, 400);
+        }
+        const seed = Number.isInteger(job.seed) ? job.seed : 42;
+        const numRuns = Number.isInteger(job.numRuns) && job.numRuns >= 1 && job.numRuns <= 200 ? job.numRuns : 50;
+        const rng = mulberry32(seed);
+        let passed = 0;
+        let counterexample = null;
+        for (let i = 0; i < numRuns; i++) {
+          const res = fn(rng);
+          if (res.ok) passed++;
+          else {
+            counterexample = { run: i, input: res.input };
+            break;
+          }
+        }
+        results.push({ property: propName, seed, numRuns, passed, ok: counterexample === null, counterexample });
+      }
+      const payload = { schema: "propbench.batch.v1", count: results.length, results };
+      const receiptSha256 = await sha256Hex(canonicalJson(payload));
+      return jsonResponse({ ok: true, ...payload, receiptSha256 });
     }
 
     return jsonResponse({ ok: false, error: "Not found" }, 404);
