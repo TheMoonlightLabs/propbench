@@ -74,3 +74,40 @@ test("Worker detects monotonicity violation in series and rejects invalid inputs
   }));
   assert.equal(unkRes.status, 400);
 });
+
+test("Worker /.well-known/x402 and POST /v1/bench/batch reject missing, arbitrary, and forged 128-hex X-Payment with 402", async () => {
+  const man = await worker.fetch(new Request("https://propbench.local/.well-known/x402"));
+  assert.equal(man.status, 200);
+  const manJson = await man.json();
+  assert.equal(manJson.scheme, "ed25519-x402-v1");
+
+  const payload = JSON.stringify({ jobs: [{ property: "sort-idempotent", seed: 1, numRuns: 10 }] });
+
+  const missing = await worker.fetch(new Request("https://propbench.local/v1/bench/batch", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: payload,
+  }));
+  assert.equal(missing.status, 402);
+
+  const arbitrary = await worker.fetch(new Request("https://propbench.local/v1/bench/batch", {
+    method: "POST",
+    headers: { "content-type": "application/json", "X-Payment": "free-pass" },
+    body: payload,
+  }));
+  assert.equal(arbitrary.status, 402);
+
+  const forgedHex = await worker.fetch(new Request("https://propbench.local/v1/bench/batch", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "X-Payment": JSON.stringify({
+        pubkey_hex: "11".repeat(32),
+        sig_hex: "22".repeat(64),
+        payload: "forged",
+      }),
+    },
+    body: payload,
+  }));
+  assert.equal(forgedHex.status, 402);
+});
